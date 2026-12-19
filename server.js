@@ -1,6 +1,8 @@
+
 "use strict";
 
 require("dotenv").config();
+
 const express = require("express");
 const cors = require("cors");
 const helmet = require("helmet");
@@ -8,406 +10,681 @@ const crypto = require("crypto");
 const admin = require("firebase-admin");
 const Razorpay = require("razorpay");
 
-/* ============================================================================
-   1. FIREBASE ADMIN & RAZORPAY INITIALIZATION
-   ============================================================================ */
-if (!admin.apps.length) {
-  if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON) {
-    const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
-    admin.initializeApp({
-      credential: admin.credential.cert(serviceAccount),
-      projectId: process.env.FIREBASE_PROJECT_ID || "shopenest-c7c02",
-      storageBucket: process.env.FIREBASE_STORAGE_BUCKET || "shopenest-c7c02.firebasestorage.app"
-    });
-  } else {
-    admin.initializeApp({
-      projectId: process.env.FIREBASE_PROJECT_ID || "shopenest-c7c02"
-    });
-  }
-}
+const app = express();
+const PORT = Number(process.env.PORT || 8080);
 
-const db = admin.firestore();
+const PROJECT_ID = process.env.FIREBASE_PROJECT_ID || "claszon-82e0a";
+const DATABASE_URL =
+  process.env.FIREBASE_DATABASE_URL ||
+  "https://claszon-82e0a-default-rtdb.firebaseio.com";
 
-const RAZORPAY_ENABLED =
-  process.env.RAZORPAY_ENABLED === "true" &&
-  Boolean(process.env.RAZORPAY_KEY_ID) &&
-  Boolean(process.env.RAZORPAY_KEY_SECRET);
+const KEY_ID = process.env.RAZORPAY_KEY_ID;
+const KEY_SECRET = process.env.RAZORPAY_KEY_SECRET;
+const WEBHOOK_SECRET = process.env.RAZORPAY_WEBHOOK_SECRET;
 
-const razorpay = RAZORPAY_ENABLED
-  ? new Razorpay({
-      key_id: process.env.RAZORPAY_KEY_ID,
-      key_secret: process.env.RAZORPAY_KEY_SECRET
-    })
-  : null;
-
-const FREE_SHIPPING_THRESHOLD = 499;
-const STANDARD_DELIVERY_FEE = 49;
+const RAZORPAY_ENABLED = Boolean(KEY_ID && KEY_SECRET);
 
 const ALLOWED_ORIGINS = [
-  "https://shopenest-c7c02.web.app",
-  "https://shopenest-c7c02.firebaseapp.com",
-  "http://localhost:3000",
-  "http://localhost:5173",
-  "http://127.0.0.1:5500"
+  "https://claszon-82e0a.web.app",
+  "https://claszon-82e0a.firebaseapp.com",
+  ...(process.env.FRONTEND_ORIGINS || "")
+    .split(",")
+    .map(v => v.trim())
+    .filter(Boolean)
 ];
 
-/* ============================================================================
-   2. EXPRESS APP & SECURITY MIDDLEWARE
-   ============================================================================ */
-const app = express();
-app.use(helmet());
-app.use(
-  cors({
-    origin(origin, callback) {
-      if (!origin || ALLOWED_ORIGINS.includes(origin)) {
-        return callback(null, true);
-      }
-      return callback(new Error("CORS origin not allowed"));
-    },
-    credentials: true
-  })
-);
-app.use(express.json({ limit: "1mb" }));
+const MIN_AMOUNT = 10;
+const MAX_AMOUNT = 1000;
+const QR_EXPIRY_SECONDS = 30 * 60;
 
-/* ============================================================================
-   3. AUTH & RBAC MIDDLEWARE
-   ============================================================================ */
-async function optionalAuth(req, _res, next) {
-  const authHeader = req.headers.authorization || "";
-  if (authHeader.startsWith("Bearer ")) {
-    const token = authHeader.slice(7).trim();
-    try {
-      req.user = await admin.auth().verifyIdToken(token);
-    } catch (_err) {
-      req.user = null;
-    }
+let razorpay = null;
+
+/* =====================================================
+   FIREBASE INITIALIZATION
+===================================================== */
+
+if (!admin.apps.length) {
+  let credential;
+
+  if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON) {
+    const serviceAccount = JSON.parse(
+      process.env.FIREBASE_SERVICE_ACCOUNT_JSON
+    );
+    credential = admin.credential.cert(serviceAccount);
   } else {
-    req.user = null;
+    credential = admin.credential.applicationDefault();
   }
-  next();
-}
 
-async function requireAuth(req, res, next) {
-  const authHeader = req.headers.authorization || "";
-  if (!authHeader.startsWith("Bearer ")) {
-    return res.status(401).json({ ok: false, error: "Unauthorized: Bearer token required" });
-  }
-  try {
-    req.user = await admin.auth().verifyIdToken(authHeader.slice(7).trim());
-    return next();
-  } catch (_err) {
-    return res.status(401).json({ ok: false, error: "Invalid or expired token" });
-  }
-}
-
-async function requireAdmin(req, res, next) {
-  await requireAuth(req, res, async () => {
-    if (!req.user || req.user.admin !== true) {
-      return res.status(403).json({ ok: false, error: "Forbidden: Admin privileges required" });
-    }
-    return next();
+  admin.initializeApp({
+    credential,
+    projectId: PROJECT_ID,
+    databaseURL: DATABASE_URL
   });
 }
 
-/* ============================================================================
-   4. VALIDATION & SERVER-SIDE PRICING HELPERS
-   ============================================================================ */
-function validateCustomer(customer) {
-  if (!customer || typeof customer !== "object") return "Customer details missing";
-  const fullName = String(customer.fullName || "").trim();
-  const mobile = String(customer.mobile || "").trim();
-  const email = String(customer.email || "").trim();
-  const address = String(customer.address || "").trim();
-  const city = String(customer.city || "").trim();
-  const stateVal = String(customer.state || "").trim();
-  const pin = String(customer.pin || "").trim();
+const db = admin.database();
 
-  if (!/^[a-zA-Z\s.'-]{3,60}$/.test(fullName)) return "Invalid full name";
-  if (!/^[6-9]\d{9}$/.test(mobile)) return "Invalid 10-digit Indian mobile number";
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) return "Invalid email address";
-  if (address.length < 10 || address.length > 250) return "Invalid delivery address";
-  if (!/^[a-zA-Z\s]{2,50}$/.test(city)) return "Invalid city name";
-  if (!stateVal) return "State is required";
-  if (!/^[1-9][0-9]{5}$/.test(pin)) return "Invalid 6-digit PIN code";
+/* =====================================================
+   RAZORPAY INITIALIZATION
+===================================================== */
 
-  return null;
+if (RAZORPAY_ENABLED) {
+  razorpay = new Razorpay({
+    key_id: KEY_ID,
+    key_secret: KEY_SECRET
+  });
 }
 
-async function calculateVerifiedCart(items) {
-  if (!Array.isArray(items) || items.length === 0) {
-    throw new Error("Cart items cannot be empty");
+/* =====================================================
+   SECURITY MIDDLEWARE
+===================================================== */
+
+app.use(helmet());
+
+app.use(cors({
+  origin(origin, callback) {
+    if (!origin || ALLOWED_ORIGINS.includes(origin)) {
+      return callback(null, true);
+    }
+    return callback(new Error("CORS origin not allowed"));
+  },
+  methods: ["GET", "POST", "OPTIONS"],
+  allowedHeaders: ["Content-Type", "Authorization"]
+}));
+
+/*
+ * Webhook MUST receive the original raw body.
+ * Keep this route before express.json().
+ */
+app.post(
+  "/api/payments/razorpay-webhook",
+  express.raw({ type: "application/json", limit: "1mb" }),
+  async (req, res) => {
+    try {
+      if (!WEBHOOK_SECRET) {
+        return res.status(503).send("Webhook secret not configured");
+      }
+
+      const signature = req.headers["x-razorpay-signature"];
+
+      if (!signature || !Buffer.isBuffer(req.body)) {
+        return res.status(400).send("Invalid webhook request");
+      }
+
+      const expected = crypto
+        .createHmac("sha256", WEBHOOK_SECRET)
+        .update(req.body)
+        .digest("hex");
+
+      const actualBuffer = Buffer.from(String(signature), "hex");
+      const expectedBuffer = Buffer.from(expected, "hex");
+
+      if (
+        actualBuffer.length !== expectedBuffer.length ||
+        !crypto.timingSafeEqual(expectedBuffer, actualBuffer)
+      ) {
+        return res.status(400).send("Invalid webhook signature");
+      }
+
+      const event = JSON.parse(req.body.toString("utf8"));
+
+      if (event.event !== "qr_code.credited") {
+        return res.status(200).json({ received: true });
+      }
+
+      const qrEntity = event.payload?.qr_code?.entity;
+      const paymentEntity = event.payload?.payment?.entity;
+
+      if (!qrEntity?.id) {
+        return res.status(400).send("QR details missing");
+      }
+
+      const qrRef = db.ref(`razorpayQROrders/${qrEntity.id}`);
+      const qrSnapshot = await qrRef.get();
+
+      if (!qrSnapshot.exists()) {
+        return res.status(404).send("QR order not found");
+      }
+
+      const stored = qrSnapshot.val();
+
+      /*
+       * Do not credit from webhook fields alone.
+       * Re-fetch the payment directly from Razorpay.
+       */
+      let paymentId = paymentEntity?.id;
+
+      if (!paymentId) {
+        const payments = await fetchQRPayments(qrEntity.id);
+        const matching = payments.find(p =>
+          p.status === "captured" &&
+          Number(p.amount) === stored.amountPaise &&
+          p.currency === "INR"
+        );
+        paymentId = matching?.id;
+      }
+
+      if (!paymentId) {
+        return res.status(202).send("Payment not ready for verification");
+      }
+
+      await verifyAndCreditQR(qrEntity.id, paymentId);
+
+      return res.status(200).json({ received: true });
+
+    } catch (error) {
+      console.error("RAZORPAY WEBHOOK ERROR:", error.message);
+      return res.status(500).send("Webhook processing failed");
+    }
   }
+);
 
-  let mrpTotal = 0;
-  let subtotal = 0;
-  const verifiedItems = [];
+app.use(express.json({ limit: "1mb" }));
 
-  for (const rawItem of items) {
-    const productId = String(rawItem.productId || "").trim();
-    const qty = Number(rawItem.qty);
+/* =====================================================
+   AUTHENTICATION
+===================================================== */
 
-    if (!productId || !Number.isInteger(qty) || qty <= 0 || qty > 50) {
-      throw new Error(`Invalid quantity for product ${productId}`);
+async function requireAuth(req, res, next) {
+  try {
+    const header = req.headers.authorization || "";
+
+    if (!header.startsWith("Bearer ")) {
+      return res.status(401).json({
+        success: false,
+        message: "Login required"
+      });
     }
 
-    const doc = await db.collection("products").doc(productId).get();
-    if (!doc.exists) {
-      throw new Error(`Product not found: ${productId}`);
-    }
+    req.user = await admin.auth().verifyIdToken(
+      header.slice(7).trim()
+    );
 
-    const prod = doc.data();
-    const stock = Number(prod.stock || 0);
-    if (stock < qty) {
-      throw new Error(`Insufficient stock for ${prod.name || productId}`);
-    }
+    return next();
 
-    const unitMrp = Number(prod.originalPrice ?? prod.sellingPrice);
-    const unitPrice = Number(prod.sellingPrice);
-    const lineTotal = unitPrice * qty;
-
-    mrpTotal += unitMrp * qty;
-    subtotal += lineTotal;
-
-    verifiedItems.push({
-      productId,
-      name: String(prod.name || productId),
-      qty,
-      unitPrice,
-      lineTotal
+  } catch (_error) {
+    return res.status(401).json({
+      success: false,
+      message: "Invalid or expired login session"
     });
   }
-
-  const discount = Math.max(0, mrpTotal - subtotal);
-  const delivery = subtotal >= FREE_SHIPPING_THRESHOLD ? 0 : STANDARD_DELIVERY_FEE;
-  const finalAmount = subtotal + delivery;
-
-  return {
-    verifiedItems,
-    pricing: {
-      mrpTotal,
-      discount,
-      subtotal,
-      delivery,
-      finalAmount
-    }
-  };
 }
 
-function generateOrderId() {
-  const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, "");
-  const code = crypto.randomInt(100000, 999999);
-  return `ORD-${dateStr}-${code}`;
-}
+/* =====================================================
+   HEALTH CHECK
+===================================================== */
 
-/* ============================================================================
-   5. PUBLIC CATALOG & HEALTH ROUTES
-   ============================================================================ */
-app.get("/api/v1/health", (_req, res) => {
+app.get("/", (_req, res) => {
   res.json({
-    ok: true,
-    project: "shopenest-c7c02",
+    success: true,
+    message: "Claszon Razorpay QR Backend Running",
+    project: PROJECT_ID,
+    razorpayEnabled: RAZORPAY_ENABLED
+  });
+});
+
+app.get("/health", (_req, res) => {
+  res.json({
+    success: true,
+    project: PROJECT_ID,
+    database: "Realtime Database",
     razorpayEnabled: RAZORPAY_ENABLED,
+    webhookConfigured: Boolean(WEBHOOK_SECRET),
     timestamp: new Date().toISOString()
   });
 });
 
-app.get("/api/v1/products", async (_req, res) => {
-  try {
-    const snap = await db.collection("products").get();
-    const products = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-    res.json({ ok: true, products });
-  } catch (err) {
-    res.status(500).json({ ok: false, error: err.message });
+/* =====================================================
+   HELPERS
+===================================================== */
+
+function validateAmount(value) {
+  const amount = Number(value);
+
+  if (
+    !Number.isFinite(amount) ||
+    amount < MIN_AMOUNT ||
+    amount > MAX_AMOUNT ||
+    Math.round(amount * 100) !== amount * 100
+  ) {
+    return null;
   }
-});
 
-/* ============================================================================
-   6. ORDER CREATION & RAZORPAY VERIFICATION ROUTES
-   ============================================================================ */
-app.post("/api/v1/orders", optionalAuth, async (req, res) => {
-  try {
-    const customerError = validateCustomer(req.body.customer);
-    if (customerError) {
-      return res.status(400).json({ ok: false, error: customerError });
-    }
+  return amount;
+}
 
-    const { verifiedItems, pricing } = await calculateVerifiedCart(req.body.items);
-    const orderId = generateOrderId();
+function makeBasicAuth() {
+  return "Basic " + Buffer.from(
+    `${KEY_ID}:${KEY_SECRET}`
+  ).toString("base64");
+}
 
-    const orderDoc = {
-      orderId,
-      userId: req.user ? req.user.uid : null,
-      orderDate: new Date().toISOString(),
-      customer: {
-        fullName: req.body.customer.fullName.trim(),
-        mobile: req.body.customer.mobile.trim(),
-        email: req.body.customer.email.trim(),
-        address: req.body.customer.address.trim(),
-        city: req.body.customer.city.trim(),
-        state: req.body.customer.state.trim(),
-        pin: req.body.customer.pin.trim()
-      },
-      items: verifiedItems,
-      pricing,
-      orderStatus: "Pending",
-      paymentStatus: "Pending Backend Verification",
-      paymentMethod: req.body.paymentMethod || "PENDING_VERIFICATION_ORDER",
-      razorpayOrderId: null,
-      razorpayPaymentId: null
-    };
-
-    await db.runTransaction(async tx => {
-      // Re-verify and decrement stock atomically
-      for (const item of verifiedItems) {
-        const ref = db.collection("products").doc(item.productId);
-        const snap = await tx.get(ref);
-        if (!snap.exists || Number(snap.data().stock || 0) < item.qty) {
-          throw new Error(`Stock changed for ${item.name}`);
-        }
-        tx.update(ref, {
-          stock: admin.firestore.FieldValue.increment(-item.qty)
-        });
+/*
+ * Fetch payment list directly from Razorpay.
+ */
+async function fetchQRPayments(qrId) {
+  const response = await fetch(
+    `https://api.razorpay.com/v1/payments/qr_codes/${encodeURIComponent(qrId)}/payments?count=100`,
+    {
+      method: "GET",
+      headers: {
+        Authorization: makeBasicAuth(),
+        "Content-Type": "application/json"
       }
-      tx.set(db.collection("orders").doc(orderId), orderDoc);
-    });
-
-    return res.status(201).json({ ok: true, order: orderDoc });
-  } catch (err) {
-    return res.status(400).json({ ok: false, error: err.message });
-  }
-});
-
-app.post("/api/v1/payments/create-order", async (req, res) => {
-  if (!RAZORPAY_ENABLED || !razorpay) {
-    return res.status(503).json({
-      ok: false,
-      error: "Razorpay gateway is disabled until backend credentials & KYC approval are configured"
-    });
-  }
-
-  try {
-    const orderId = String(req.body.orderId || "").trim();
-    const orderSnap = await db.collection("orders").doc(orderId).get();
-    if (!orderSnap.exists) {
-      return res.status(404).json({ ok: false, error: "Order not found" });
     }
-
-    const orderData = orderSnap.data();
-    const amountPaise = Math.round(Number(orderData.pricing.finalAmount) * 100);
-
-    const rzOrder = await razorpay.orders.create({
-      amount: amountPaise,
-      currency: "INR",
-      receipt: orderId,
-      notes: { shopNestOrderId: orderId }
-    });
-
-    await orderSnap.ref.update({ razorpayOrderId: rzOrder.id });
-
-    return res.json({
-      ok: true,
-      razorpayKeyId: process.env.RAZORPAY_KEY_ID,
-      razorpayOrderId: rzOrder.id,
-      amountPaise,
-      currency: "INR"
-    });
-  } catch (err) {
-    return res.status(500).json({ ok: false, error: err.message });
-  }
-});
-
-app.post("/api/v1/payments/verify", async (req, res) => {
-  if (!RAZORPAY_ENABLED || !process.env.RAZORPAY_KEY_SECRET) {
-    return res.status(503).json({ ok: false, error: "Razorpay verification not enabled" });
-  }
-
-  const { orderId, razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body || {};
-  if (!orderId || !razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
-    return res.status(400).json({ ok: false, error: "Missing payment verification parameters" });
-  }
-
-  const expectedSignature = crypto
-    .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
-    .update(`${razorpay_order_id}|${razorpay_payment_id}`)
-    .digest("hex");
-
-  const isValid = crypto.timingSafeEqual(
-    Buffer.from(expectedSignature),
-    Buffer.from(String(razorpay_signature))
   );
 
-  if (!isValid) {
-    return res.status(400).json({ ok: false, error: "Invalid payment signature" });
+  const data = await response.json();
+
+  if (!response.ok) {
+    throw new Error(
+      data.error?.description || "Could not fetch QR payments"
+    );
   }
 
-  await db.collection("orders").doc(String(orderId)).update({
-    paymentStatus: "Paid",
-    orderStatus: "Confirmed",
-    razorpayOrderId: razorpay_order_id,
-    razorpayPaymentId: razorpay_payment_id,
-    paidAt: new Date().toISOString()
+  return data.items || [];
+}
+
+/* =====================================================
+   WALLET CREDIT - IDEMPOTENT TRANSACTION
+===================================================== */
+
+async function creditWalletOnce(uid, paymentId, amount) {
+  const userRef = db.ref(`users/${uid}`);
+
+  const result = await userRef.transaction(current => {
+    if (!current || typeof current !== "object") {
+      return;
+    }
+
+    if (!current.creditedRazorpayPayments) {
+      current.creditedRazorpayPayments = {};
+    }
+
+    if (current.creditedRazorpayPayments[paymentId] === true) {
+      return current;
+    }
+
+    const oldBalance = Number(current.balance || 0);
+
+    if (!Number.isFinite(oldBalance) || oldBalance < 0) {
+      return;
+    }
+
+    current.balance = Number(
+      (oldBalance + amount).toFixed(2)
+    );
+
+    current.creditedRazorpayPayments[paymentId] = true;
+
+    return current;
   });
 
-  return res.json({ ok: true, verified: true, orderId });
-});
-
-/* ============================================================================
-   7. CUSTOMER & ADMIN ROUTES
-   ============================================================================ */
-app.get("/api/v1/orders/my", requireAuth, async (req, res) => {
-  try {
-    const snap = await db
-      .collection("orders")
-      .where("userId", "==", req.user.uid)
-      .orderBy("orderDate", "desc")
-      .get();
-    const orders = snap.docs.map(d => d.data());
-    res.json({ ok: true, orders });
-  } catch (err) {
-    res.status(500).json({ ok: false, error: err.message });
-  }
-});
-
-app.post("/api/v1/support", optionalAuth, async (req, res) => {
-  const name = String(req.body.name || "").trim();
-  const email = String(req.body.email || "").trim();
-  const message = String(req.body.message || "").trim();
-  const orderId = String(req.body.orderId || "").trim();
-
-  if (!name || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email) || message.length < 5) {
-    return res.status(400).json({ ok: false, error: "Invalid support request fields" });
+  if (!result.committed) {
+    throw new Error("Wallet transaction could not be committed");
   }
 
-  const ticketRef = await db.collection("supportTickets").add({
-    userId: req.user ? req.user.uid : null,
-    name,
-    email,
-    orderId,
-    message,
-    status: "Open",
-    createdAt: new Date().toISOString()
+  return {
+    alreadyCredited:
+      result.snapshot.val()?.creditedRazorpayPayments?.[paymentId] === true
+  };
+}
+
+/* =====================================================
+   VERIFY QR PAYMENT AND CREDIT WALLET
+===================================================== */
+
+async function verifyAndCreditQR(qrId, paymentId) {
+  const qrRef = db.ref(`razorpayQROrders/${qrId}`);
+  const snapshot = await qrRef.get();
+
+  if (!snapshot.exists()) {
+    throw new Error("QR order not found");
+  }
+
+  const stored = snapshot.val();
+
+  if (!stored.uid || !stored.amountPaise) {
+    throw new Error("Invalid stored QR order");
+  }
+
+  /*
+   * Verify payment from Razorpay API, not browser data.
+   */
+  const payments = await fetchQRPayments(qrId);
+
+  const payment = payments.find(p => p.id === paymentId);
+
+  if (!payment) {
+    throw new Error("Payment not found against this QR");
+  }
+
+  if (
+    payment.status !== "captured" ||
+    payment.currency !== "INR" ||
+    Number(payment.amount) !== Number(stored.amountPaise)
+  ) {
+    throw new Error("Payment amount or status mismatch");
+  }
+
+  /*
+   * QR is single-use and fixed amount.
+   * First captured payment is the only valid wallet credit.
+   */
+  const existingPayment = stored.paymentId;
+
+  if (existingPayment && existingPayment !== paymentId) {
+    throw new Error("Another payment is already linked to this QR");
+  }
+
+  const lockRef = db.ref(`razorpayQROrders/${qrId}`);
+
+  const lockResult = await lockRef.transaction(current => {
+    if (!current) return;
+
+    if (current.paymentId && current.paymentId !== paymentId) {
+      return;
+    }
+
+    current.paymentId = paymentId;
+    current.paymentStatus = "captured";
+    current.updatedAt = Date.now();
+
+    return current;
   });
 
-  return res.status(201).json({ ok: true, ticketId: ticketRef.id });
-});
-
-app.patch("/api/v1/admin/orders/:orderId/status", requireAdmin, async (req, res) => {
-  const allowedStatuses = ["Pending", "Confirmed", "Processing", "Shipped", "Delivered", "Cancelled", "Refunded"];
-  const nextStatus = String(req.body.orderStatus || "").trim();
-
-  if (!allowedStatuses.includes(nextStatus)) {
-    return res.status(400).json({ ok: false, error: "Invalid order status" });
+  if (!lockResult.committed) {
+    throw new Error("Payment record could not be locked");
   }
 
-  await db.collection("orders").doc(req.params.orderId).update({
-    orderStatus: nextStatus,
-    updatedAt: new Date().toISOString()
+  /*
+   * Atomic per-user transaction:
+   * balance + payment marker change together.
+   */
+  const creditResult = await creditWalletOnce(
+    stored.uid,
+    paymentId,
+    Number(stored.amount)
+  );
+
+  await lockRef.update({
+    paymentStatus: "success",
+    credited: true,
+    creditedAt: Date.now()
   });
 
-  return res.json({ ok: true, orderId: req.params.orderId, orderStatus: nextStatus });
+  return {
+    success: true,
+    payment_status: "success",
+    amount: stored.amount,
+    alreadyCredited: creditResult.alreadyCredited
+  };
+}
+
+/* =====================================================
+   CREATE DYNAMIC UPI QR
+===================================================== */
+
+app.post(
+  "/api/payments/create-order",
+  requireAuth,
+  async (req, res) => {
+    try {
+      if (!RAZORPAY_ENABLED || !razorpay) {
+        return res.status(503).json({
+          success: false,
+          message: "Razorpay credentials are not configured"
+        });
+      }
+
+      const amount = validateAmount(req.body?.amount);
+
+      if (amount === null) {
+        return res.status(400).json({
+          success: false,
+          message: "Recharge amount must be between ₹10 and ₹1000"
+        });
+      }
+
+      const uid = req.user.uid;
+
+      const userSnapshot = await db.ref(`users/${uid}`).get();
+
+      if (!userSnapshot.exists()) {
+        return res.status(404).json({
+          success: false,
+          message: "User profile not found"
+        });
+      }
+
+      const localId =
+        "CLZ" + Date.now() + crypto.randomBytes(5).toString("hex");
+
+      const amountPaise = Math.round(amount * 100);
+
+      const closeBy =
+        Math.floor(Date.now() / 1000) + QR_EXPIRY_SECONDS;
+
+      /*
+       * Razorpay Dynamic QR Code API.
+       * This requires QR Codes feature activation.
+       */
+      const qr = await razorpay.qrCode.create({
+        type: "upi_qr",
+        name: "Claszon Wallet",
+        usage: "single_use",
+        fixed_amount: true,
+        payment_amount: amountPaise,
+        description: `Claszon Wallet Recharge ${localId}`,
+        close_by: closeBy,
+        notes: {
+          app: "Claszon",
+          local_reference: localId,
+          firebase_uid: uid
+        }
+      });
+
+      await db.ref(`razorpayQROrders/${qr.id}`).set({
+        uid,
+        localId,
+        qrId: qr.id,
+        amount,
+        amountPaise,
+        currency: "INR",
+        paymentStatus: "pending",
+        credited: false,
+        createdAt: Date.now(),
+        closeBy: qr.close_by || closeBy
+      });
+
+      return res.status(201).json({
+        success: true,
+
+        // Compatibility identifier for old status URL.
+        order_id: qr.id,
+
+        qr_code_id: qr.id,
+        qr_image_url: qr.image_url,
+        image_url: qr.image_url,
+
+        amount: amountPaise,
+        amount_rupees: amount,
+        currency: "INR",
+        payment_status: "pending",
+        name: "Claszon",
+        description: "Wallet Recharge",
+        close_by: qr.close_by || closeBy
+      });
+
+    } catch (error) {
+      console.error("CREATE QR ERROR:", error.message);
+
+      return res.status(500).json({
+        success: false,
+        message: error.error?.description ||
+          error.message ||
+          "Could not create Razorpay QR"
+      });
+    }
+  }
+);
+
+/* =====================================================
+   VERIFY / CHECK QR PAYMENT
+===================================================== */
+
+app.post(
+  "/api/payments/verify",
+  requireAuth,
+  async (req, res) => {
+    try {
+      const qrId = String(
+        req.body?.qr_code_id ||
+        req.body?.razorpay_order_id ||
+        req.body?.order_id ||
+        ""
+      ).trim();
+
+      const paymentId = String(
+        req.body?.razorpay_payment_id ||
+        req.body?.payment_id ||
+        ""
+      ).trim();
+
+      if (!qrId || !paymentId) {
+        return res.status(400).json({
+          success: false,
+          message: "QR ID and payment ID are required"
+        });
+      }
+
+      const snapshot = await db.ref(`razorpayQROrders/${qrId}`).get();
+
+      if (
+        !snapshot.exists() ||
+        snapshot.val().uid !== req.user.uid
+      ) {
+        return res.status(403).json({
+          success: false,
+          message: "QR does not belong to this user"
+        });
+      }
+
+      const result = await verifyAndCreditQR(qrId, paymentId);
+
+      return res.status(200).json(result);
+
+    } catch (error) {
+      console.error("QR VERIFY ERROR:", error.message);
+
+      return res.status(202).json({
+        success: false,
+        payment_status: "pending",
+        message: error.message || "Payment is not verified yet"
+      });
+    }
+  }
+);
+
+/* =====================================================
+   CHECK PAYMENT STATUS
+===================================================== */
+
+app.get(
+  "/api/payments/:orderId/status",
+  requireAuth,
+  async (req, res) => {
+    try {
+      if (!RAZORPAY_ENABLED) {
+        return res.status(503).json({
+          success: false,
+          message: "Razorpay is not configured"
+        });
+      }
+
+      const qrId = String(req.params.orderId || "");
+
+      const qrRef = db.ref(`razorpayQROrders/${qrId}`);
+      const snapshot = await qrRef.get();
+
+      if (!snapshot.exists()) {
+        return res.status(404).json({
+          success: false,
+          message: "QR payment not found"
+        });
+      }
+
+      const stored = snapshot.val();
+
+      if (stored.uid !== req.user.uid) {
+        return res.status(403).json({
+          success: false,
+          message: "You cannot access this payment"
+        });
+      }
+
+      if (stored.paymentStatus === "success" && stored.credited === true) {
+        return res.json({
+          success: true,
+          payment_status: "success",
+          amount: stored.amount
+        });
+      }
+
+      const payments = await fetchQRPayments(qrId);
+
+      const captured = payments.find(p =>
+        p.status === "captured" &&
+        p.currency === "INR" &&
+        Number(p.amount) === Number(stored.amountPaise)
+      );
+
+      if (captured) {
+        const result = await verifyAndCreditQR(qrId, captured.id);
+        return res.status(200).json(result);
+      }
+
+      return res.status(202).json({
+        success: true,
+        payment_status: "pending",
+        message: "Payment has not been captured yet"
+      });
+
+    } catch (error) {
+      console.error("STATUS CHECK ERROR:", error.message);
+
+      return res.status(500).json({
+        success: false,
+        message: "Could not check payment status"
+      });
+    }
+  }
+);
+
+/* =====================================================
+   ERROR HANDLER
+===================================================== */
+
+app.use((err, _req, res, _next) => {
+  console.error("SERVER ERROR:", err.message);
+
+  res.status(500).json({
+    success: false,
+    message: "Internal server error"
+  });
 });
 
-const PORT = Number(process.env.PORT || 8080);
+/* =====================================================
+   START SERVER
+===================================================== */
+
 app.listen(PORT, () => {
-  console.log(`ShopNest backend listening on port ${PORT}`);
+  console.log("-----------------------------------");
+  console.log("CLASZON PAYMENT BACKEND RUNNING");
+  console.log("Port:", PORT);
+  console.log("Firebase Project:", PROJECT_ID);
+  console.log("Database: Realtime Database");
+  console.log("Razorpay Enabled:", RAZORPAY_ENABLED);
+  console.log("Webhook Configured:", Boolean(WEBHOOK_SECRET));
+  console.log("-----------------------------------");
 });
